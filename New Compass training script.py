@@ -1,58 +1,39 @@
 # Databricks notebook source
-# MAGIC %md # XGBoost for Cost Prediction
+# MAGIC %md # Predict logistics costs at order creation
 
 # COMMAND ----------
 
 import mlflow
+import optuna
+import pandas as pd
 from mlflow.deployments import get_deploy_client
+from sklearn.compose import ColumnTransformer
+from sklearn.metrics import mean_absolute_percentage_error, mean_squared_error, r2_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import OneHotEncoder
+from xgboost import XGBRegressor
+
+MODEL_NAME = "generic_catalog.ml_schema.xgb_best_model"
+ENDPOINT = "cost_prediction_endpoint"
+DEPLOY = False
+SEED = 42
+
 mlflow.set_registry_uri("databricks-uc")
 mlflow.autolog(disable=True)
 
 # COMMAND ----------
 
-# MAGIC %pip install --upgrade hyperopt xgboost optuna
-# MAGIC %pip uninstall -y scikit-learn
-# MAGIC %pip install scikit-learn==1.5.2
-
-# COMMAND ----------
-
-import numpy as np
-import pandas as pd
-import optuna
-from hyperopt import fmin, tpe, hp, SparkTrials, STATUS_OK
-from sklearn.metrics import mean_squared_error, mean_absolute_percentage_error, r2_score
-from sklearn.model_selection import train_test_split, KFold
-from xgboost import XGBRegressor
-import hashlib
-
-# COMMAND ----------
-
-# MAGIC %md ## Setup
-# MAGIC - Configure MLflow with Unity Catalog
-# MAGIC - Define catalog and schema
-# MAGIC - Prepare and preprocess data
-
-# COMMAND ----------
-
-CATALOG_NAME = "generic_catalog"
-SCHEMA_NAME = "ml_schema"
-
-# COMMAND ----------
-
-# MAGIC %md ### Sample Data Query
-# MAGIC This is a generalized version of the data preparation query
+# MAGIC %md ## Build one row per completed transaction
 
 # COMMAND ----------
 
 query = """
 WITH transactions AS (
-    SELECT  
+    SELECT
         t.id AS transaction_id,
         CAST(t.created_date AS DATE) AS created_date,
-        CAST(t.delivery_date AS DATE) AS delivery_date,
         t.total_amount AS transaction_total,
         t.estimated_cost AS estimated_cost,
-        t.margin AS transaction_margin,
         t.destination_country,
         t.destination_city
     FROM source.transactions t
@@ -61,9 +42,8 @@ WITH transactions AS (
 ),
 
 suppliers AS (
-    SELECT 
+    SELECT
         s.id AS supplier_id,
-        s.supplier_name,
         s.city AS supplier_city,
         s.country AS supplier_country
     FROM source.suppliers s
@@ -71,7 +51,7 @@ suppliers AS (
 ),
 
 items AS (
-    SELECT 
+    SELECT
         i.transaction_id,
         i.quantity,
         i.unit_price,
@@ -80,11 +60,7 @@ items AS (
         s.supplier_city AS city,
         s.supplier_country AS country,
         p.units_per_container,
-        p.containers_per_shipment,
-        CASE 
-            WHEN p.containers_per_shipment IS NOT NULL THEN i.quantity / p.containers_per_shipment
-            ELSE NULL
-        END AS shipment_share
+        i.quantity / NULLIF(p.containers_per_shipment, 0) AS shipment_share
     FROM source.transaction_items i
     JOIN source.supplier_products sp ON i.product_id = sp.product_id
     JOIN suppliers s ON sp.supplier_id = s.supplier_id
@@ -92,7 +68,7 @@ items AS (
 ),
 
 agg_items AS (
-    SELECT 
+    SELECT
         transaction_id,
         SUM(shipment_share) AS total_shipment_share,
         AVG(shipment_share) AS avg_shipment_share,
@@ -110,7 +86,7 @@ agg_items AS (
 ),
 
 actual_costs AS (
-    SELECT 
+    SELECT
         e.transaction_id,
         SUM(e.actual_cost) AS actual_cost
     FROM source.events e
@@ -136,154 +112,138 @@ SELECT
 FROM transactions t
 JOIN agg_items ai ON t.transaction_id = ai.transaction_id
 JOIN actual_costs ac ON t.transaction_id = ac.transaction_id
-ORDER BY t.created_date
 """
 
-data_df = spark.sql(query)
-spark.sql(f"DROP TABLE IF EXISTS {CATALOG_NAME}.{SCHEMA_NAME}.training_data")
-data_df.write.saveAsTable(f"{CATALOG_NAME}.{SCHEMA_NAME}.training_data")
+data = spark.sql(query).toPandas()
 
 # COMMAND ----------
 
-# MAGIC %md ### Preprocess Data
+# MAGIC %md ## Reserve the latest dates for testing
 
 # COMMAND ----------
 
-data = spark.read.table(f"{CATALOG_NAME}.{SCHEMA_NAME}.training_data").toPandas()
+LOCATIONS = ["destination_country", "destination_city"]
 
-def hash_encoding(val, num_bins=1000):
-    return int(hashlib.sha256(str(val).encode()).hexdigest(), 16) % num_bins
 
-def preprocess_data(df, train_stats=None):
-    df = df.copy()
-    is_train = train_stats is None
-    if is_train:
-        train_stats = {}
-    
-    # Date features
-    for col in ['created_date', 'delivery_date']:
-        df[col] = pd.to_datetime(df[col], errors='coerce')
-    df['delivery_days'] = (df['delivery_date'] - df['created_date']).dt.days
-    
-    # Numeric columns
-    num_cols = ['transaction_total', 'transaction_margin', 'total_quantity',
-                'num_suppliers', 'num_countries', 'total_shipment_share']
-    for col in num_cols:
-        if is_train:
-            train_stats[f'{col}_median'] = df[col].median()
-        df[col].fillna(train_stats[f'{col}_median'], inplace=True)
-    
-    # Hash encoding
-    for col in ['destination_country', 'destination_city']:
-        df[f'{col}_hash'] = df[col].apply(lambda x: hash_encoding(x))
-    
-    # Target and features
-    y = df['actual_cost']
-    X = df.drop(columns=['transaction_id', 'created_date', 'delivery_date', 
-                        'estimated_cost', 'actual_cost',
-                        'destination_country', 'destination_city'])
-    
-    return (X, y, train_stats) if is_train else (X, y)
+def split_by_date(frame):
+    """Keep transactions from the same day together."""
+    days = pd.to_datetime(frame["created_date"]).dt.normalize()
+    dates = days.dropna().sort_values().unique()
+    if days.isna().any() or len(dates) < 3:
+        raise ValueError("Provide valid creation dates spanning at least three days.")
 
-# Split and preprocess
-train_df, test_df = train_test_split(data, test_size=0.2, random_state=42)
-X_train, y_train, train_stats = preprocess_data(train_df)
-X_test, y_test = preprocess_data(test_df, train_stats)
+    validation_start = dates[int(len(dates) * 0.6)]
+    test_start = dates[int(len(dates) * 0.8)]
+    return (
+        frame[days < validation_start],
+        frame[(days >= validation_start) & (days < test_start)],
+        frame[days >= test_start],
+    )
+
+
+def features(frame):
+    excluded = ["transaction_id", "created_date", "actual_cost", "estimated_cost"]
+    numeric = frame.drop(columns=LOCATIONS + excluded)
+    return pd.concat([numeric.astype(float), frame[LOCATIONS].fillna("Unknown")], axis=1)
+
+
+train, validation, test = split_by_date(data)
+X_train, X_val, X_test = map(features, (train, validation, test))
+y_train = train["actual_cost"].astype(float)
+y_val = validation["actual_cost"].astype(float)
+y_test = test["actual_cost"].astype(float)
 
 # COMMAND ----------
 
-# Hyperparameter Tuning
+# MAGIC %md ## Tune on validation RMSE
+
+# COMMAND ----------
+
+def build_model(params):
+    encoder = ColumnTransformer(
+        [("location", OneHotEncoder(handle_unknown="ignore"), LOCATIONS)],
+        remainder="passthrough",
+    )
+    return make_pipeline(encoder, XGBRegressor(random_state=SEED, **params))
+
+
+def rmse(actual, predicted):
+    return mean_squared_error(actual, predicted) ** 0.5
+
+
 def objective(trial):
     params = {
-        'n_estimators': trial.suggest_int('n_estimators', 100, 1000),
-        'learning_rate': trial.suggest_float('learning_rate', 1e-3, 0.3, log=True),
-        'max_depth': trial.suggest_int('max_depth', 3, 10),
-        'subsample': trial.suggest_float('subsample', 0.5, 1.0),
-        'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 1.0),
-        'reg_alpha': trial.suggest_float('reg_alpha', 1e-8, 10.0, log=True),
-        'reg_lambda': trial.suggest_float('reg_lambda', 1e-8, 10.0, log=True),
+        "n_estimators": trial.suggest_int("n_estimators", 100, 1000),
+        "learning_rate": trial.suggest_float("learning_rate", 1e-3, 0.3, log=True),
+        "max_depth": trial.suggest_int("max_depth", 3, 10),
+        "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+        "reg_alpha": trial.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
+        "reg_lambda": trial.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
     }
-    
-    model = XGBRegressor(**params, random_state=42)
-    scores = []
-    
-    for train_idx, val_idx in KFold(n_splits=5).split(X_train):
-        model.fit(X_train.iloc[train_idx], y_train.iloc[train_idx])
-        preds = model.predict(X_train.iloc[val_idx])
-        scores.append(np.sqrt(mean_squared_error(y_train.iloc[val_idx], preds)))
-        
-    return np.mean(scores)
+    model = build_model(params)
+    model.fit(X_train, y_train)
+    return rmse(y_val, model.predict(X_val))
 
-study = optuna.create_study(direction='minimize')
+
+study = optuna.create_study(sampler=optuna.samplers.TPESampler(seed=SEED))
 study.optimize(objective, n_trials=50)
 
-# Final Model Training
-best_params = study.best_params
+# COMMAND ----------
+
+# MAGIC %md ## Refit and compare with existing estimates
 
 # COMMAND ----------
 
-def rmse(y_true, y_pred):
-    return np.sqrt(mean_squared_error(y_true, y_pred))
-
-mlflow.autolog(disable=False)
-with mlflow.start_run(run_name='xgb_best_model'):
-    best_model = XGBRegressor(**best_params)
-    best_model.fit(X_train, y_train)
-    
-    y_pred_test = best_model.predict(X_test)
-    
-    rmse_test = rmse(y_test, y_pred_test)
-    mape_test = mean_absolute_percentage_error(y_test, y_pred_test)
-    r2_test = r2_score(y_test, y_pred_test)
-    
-    mlflow.log_metrics({
-        "rmse_test": rmse_test,
-        "mape_test": mape_test,
-        "r2_test": r2_test
-    })
-    
-    print(f"\n[TEST] RMSE: {rmse_test:.2f}")
-    print(f"[TEST] MAPE: {mape_test:.2f}")
-    print(f"[TEST] R-squared: {r2_test:.2f}")
-
-# COMMAND ----------
-
-runs = mlflow.search_runs()
-best_run = runs.sort_values('metrics.rmse_test', ascending=True).iloc[0]
-best_run_id = best_run.run_id
-
-print(f"Best Run ID: {best_run_id}")
-print(f"Best RMSE: {best_run['metrics.rmse_test']}")
-
-# COMMAND ----------
-
-model_uri = f'runs:/{best_run_id}/model'
-mlflow.register_model(model_uri, f"{CATALOG_NAME}.{SCHEMA_NAME}.xgb_best_model")
-
-client = mlflow.tracking.MlflowClient()
-latest_version = client.search_model_versions(
-    f"name='{CATALOG_NAME}.{SCHEMA_NAME}.xgb_best_model'"
-)[0].version
-
-client.set_registered_model_alias(
-    name=f"{CATALOG_NAME}.{SCHEMA_NAME}.xgb_best_model",
-    alias="Production",
-    version=latest_version
-)
-
-deploy_client = get_deploy_client("databricks")
-endpoint = deploy_client.update_endpoint(
-    endpoint="cost_prediction_endpoint",
-    config={
-        "served_entities": [
-            {
-                "entity_name": f"{CATALOG_NAME}.{SCHEMA_NAME}.xgb_best_model",
-                "entity_version": latest_version,
-                "workload_size": "Small",
-                "scale_to_zero_enabled": True
-            }
-        ],
+def evaluate(model, X_test, y_test, estimates):
+    predictions = model.predict(X_test)
+    metrics = {
+        "rmse_test": rmse(y_test, predictions),
+        "mape_test": mean_absolute_percentage_error(y_test, predictions),
     }
-)
+    if len(y_test) > 1:
+        metrics["r2_test"] = r2_score(y_test, predictions)
 
-print('Deployment completed')
+    # Compare both methods on exactly the orders that have an estimate.
+    estimates = estimates.astype(float)
+    available = estimates.notna()
+    metrics["estimate_coverage"] = available.mean()
+    if available.any():
+        actual = y_test[available]
+        metrics["baseline_rmse"] = rmse(actual, estimates[available])
+        metrics["model_rmse_with_estimate"] = rmse(actual, predictions[available])
+    return metrics
+
+
+with mlflow.start_run(run_name="logistics_cost"):
+    model = build_model(study.best_params)
+    model.fit(pd.concat([X_train, X_val]), pd.concat([y_train, y_val]))
+    metrics = evaluate(model, X_test, y_test, test["estimated_cost"])
+    mlflow.log_params(study.best_params)
+    mlflow.log_metrics({"rmse_validation": study.best_value, **metrics})
+    model_info = mlflow.sklearn.log_model(
+        model, artifact_path="model", input_example=X_train.head()
+    )
+    print(pd.Series(metrics).round(4))
+
+# COMMAND ----------
+
+# MAGIC %md ## Optional deployment to an existing endpoint
+
+# COMMAND ----------
+
+if DEPLOY:
+    version = mlflow.register_model(model_info.model_uri, MODEL_NAME).version
+    entity = {
+        "entity_name": MODEL_NAME,
+        "entity_version": version,
+        "workload_size": "Small",
+        "scale_to_zero_enabled": True,
+    }
+    get_deploy_client("databricks").update_endpoint(
+        endpoint=ENDPOINT, config={"served_entities": [entity]}
+    )
+    mlflow.tracking.MlflowClient().set_registered_model_alias(
+        MODEL_NAME, "Production", version
+    )
+    print(f"Requested deployment of {MODEL_NAME} version {version}")
