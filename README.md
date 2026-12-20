@@ -21,3 +21,29 @@ The example assumes one active supplier match per product. Multiple matches can 
 The saved pipeline accepts numeric order aggregates and the original destination country and city strings. See the MLflow input example for the exact schema. Clients using the previous hashed locations or delivery duration need to update their inputs.
 
 To publish a reviewed run, set the Unity Catalog model name and existing endpoint, then set `DEPLOY = True` and run only the deployment cell in the same session. This updates the endpoint configuration and Production alias. Check endpoint readiness in Databricks.
+
+## Monitor prediction quality
+
+Run the dashboard locally from the repository root with Python 3.11 or later.
+
+```bash
+python -m pip install "streamlit>=1.42,<2" pandas numpy
+python -m streamlit run dashboard.py
+```
+
+The demo simulates larger orders and rising errors. Upload a CSV to replace it. To try the notebook's held-out orders, run this after training and download the resulting file from your workspace.
+
+```python
+report = X_test.copy()
+report["created_date"] = test["created_date"]
+report["predicted_cost"] = model.predict(X_test)
+report["actual_cost"] = y_test
+report.to_csv("orders.csv", index=False)
+```
+
+For production, log the prediction and inputs at order creation. Join final costs by transaction ID, then remove IDs before exporting. Use one row per order, a single model version and one currency. Leave pending costs blank. All extra columns are treated as features. Keep the same reference dates across uploads.
+
+- Supply at least 42 days. The first 28 days establish normal error. The chart starts with the next seven-day window and ignores trailing partial weeks. Include data through the last fully observed day.
+- The default recommendation is to train a challenger when both latest weeks exceed reference RMSE by more than 20%. Each week and the reference period need at least 50 known costs and 80% coverage. Check for late or biased labels before acting.
+- Drift compares feature shares in the reference and latest two weeks using total variation distance. Numeric features with more than ten reference values use reference quintile bins. Missing values count separately. A score of 0.20 prompts investigation.
+- These thresholds are starting points. Calibrate them against historical fluctuations and business costs. The dashboard reads snapshots and never triggers training or deployment.
